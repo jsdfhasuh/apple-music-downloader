@@ -29,3 +29,12 @@ wrapper-recovery-docker-context: ""
 wrapper-recovery-timeout-seconds: 60
 wrapper-recovery-cooldown-seconds: 120
 wrapper-recovery-max-retries-per-task: 1
+
+# Preflight probe: before each download, test whether decrypt-m3u8-port is
+# reachable. Probing is harmless and enabled by default. When the port is
+# unreachable AND wrapper-recovery-enabled is true, the wrapper container is
+# restarted and the download waits until the port is ready (or the readiness
+# timeout elapses). Without recovery enabled, an unreachable port is only logged.
+wrapper-preflight-enabled: true
+wrapper-preflight-timeout-seconds: 3
+wrapper-preflight-readiness-timeout-seconds: 30

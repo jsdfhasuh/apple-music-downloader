@@ -513,6 +513,56 @@ async function cancelTask(taskId) {
 }
 
 
+async function cancelQueuedTasks() {
+  if (state.demoMode) {
+    const tasks = getDemoTasks();
+    const queuedTasks = tasks.filter((task) => task.status === "queued");
+    for (const task of queuedTasks) {
+      task.status = "cancelled";
+      task.stage = "cancelled";
+      task.error = "cancelled before start";
+      task.progress = 0;
+      updateDemoSubscriptionAfterTaskCancellation(task);
+    }
+    return {
+      cancelledCount: queuedTasks.length,
+      skippedCount: tasks.length - queuedTasks.length,
+      cancelledTaskIds: queuedTasks.map((task) => task.taskId),
+      errors: [],
+    };
+  }
+  const response = await fetch("/api/tasks/cancel-queued", {
+    method: "POST"
+  });
+  const payload = await response.json();
+  if (!response.ok) {
+    throw new Error(payload.error || "取消排队失败")
+  }
+  return payload;
+}
+
+
+async function clearTerminalTasks() {
+  if (state.demoMode) {
+    const terminalTasks = demoStore.tasks.filter((task) => isTerminalTaskStatus(task.status));
+    const clearedTaskIds = terminalTasks.map((task) => task.taskId);
+    demoStore.tasks = demoStore.tasks.filter((task) => !isTerminalTaskStatus(task.status));
+    return {
+      clearedCount: clearedTaskIds.length,
+      clearedTaskIds,
+    };
+  }
+  const response = await fetch("/api/tasks/clear-terminal", {
+    method: "POST"
+  });
+  const payload = await response.json();
+  if (!response.ok) {
+    throw new Error(payload.error || "清空已结束任务失败")
+  }
+  return payload;
+}
+
+
 function formatSubscriptionScanSummary(payload) {
   const scannedCount = Number(payload.scannedCount ?? 1);
   const foundCount = Number(payload.foundCount ?? 0);
@@ -1079,6 +1129,7 @@ function getTaskSummaryCounts(tasks) {
     queueCount: tasks.filter((task) => task.status === "queued").length,
     successCount: tasks.filter((task) => task.status === "completed").length,
     failureCount: tasks.filter((task) => task.status === "failed").length,
+    terminalCount: tasks.filter((task) => isTerminalTaskStatus(task.status)).length,
   };
 }
 
@@ -1117,6 +1168,14 @@ function updateSummaryFromTasks(tasks) {
   document.getElementById("queue-count").textContent = String(counts.queueCount);
   document.getElementById("success-count").textContent = String(counts.successCount);
   document.getElementById("failure-count").textContent = String(counts.failureCount);
+  const cancelQueuedButton = document.getElementById("cancel-queued-button");
+  if (cancelQueuedButton) {
+    cancelQueuedButton.disabled = counts.queueCount === 0;
+  }
+  const clearTerminalButton = document.getElementById("clear-terminal-tasks-button");
+  if (clearTerminalButton) {
+    clearTerminalButton.disabled = counts.terminalCount === 0;
+  }
 }
 
 
@@ -1524,6 +1583,16 @@ function getAlbumUserStateLabel(userState) {
 }
 
 
+function shouldShowAlbumStatusBadge(detectedStatus, userState) {
+  const normalizedStatus = normalizeAlbumStatus(detectedStatus);
+  const normalizedUserState = normalizeAlbumUserState(userState);
+  if (["ignored", "imported"].includes(normalizedUserState) && ["missing", "seen"].includes(normalizedStatus)) {
+    return false;
+  }
+  return true;
+}
+
+
 function canDownloadAlbum(album) {
   if (album?.canDownload === true) {
     return true;
@@ -1928,6 +1997,9 @@ function renderSubscriptionAlbums(subscription) {
     const selectable = userState === "pending" && canDownloadAlbum(album);
     const checked = selectable && selectedAlbumIdSet.has(albumId);
     const downloadable = canDownloadAlbum(album);
+    const statusBadge = shouldShowAlbumStatusBadge(detectedStatus, userState)
+      ? `<span class="badge album-status album-status-${detectedStatus}">${escapeHtml(getAlbumStatusLabel(detectedStatus))}</span>`
+      : "";
     const actions = [];
     if (downloadable) {
       actions.push(`<button type="button" class="secondary-button compact-button subscription-album-action-btn" data-subscription-id="${escapeHtml(subscriptionId)}" data-album-id="${escapeHtml(albumId)}" data-action="download">下载</button>`);
@@ -1955,7 +2027,7 @@ function renderSubscriptionAlbums(subscription) {
           <p>${releaseDate}<span>ID ${escapeHtml(album.albumId || "-")}</span></p>
         </div>
         <div class="subscription-album-state">
-          <span class="badge album-status album-status-${detectedStatus}">${escapeHtml(getAlbumStatusLabel(detectedStatus))}</span>
+          ${statusBadge}
           <span class="badge album-user-state album-user-state-${userState}">${escapeHtml(getAlbumUserStateLabel(userState))}</span>
         </div>
         <div class="subscription-album-actions">${actions.join("")}</div>
@@ -2370,6 +2442,36 @@ async function handleCancelTask(taskId) {
 }
 
 
+async function handleCancelQueuedTasks() {
+  document.getElementById("form-error").textContent = "";
+  setSubmissionNote("");
+  const payload = await cancelQueuedTasks();
+  const cancelledCount = Number(payload.cancelledCount || 0);
+  const errorCount = Array.isArray(payload.errors) ? payload.errors.length : 0;
+  setSubmissionNote(errorCount > 0
+    ? `已取消 ${cancelledCount} 个排队任务，${errorCount} 个取消失败`
+    : `已取消 ${cancelledCount} 个排队任务`);
+  await refreshTaskList();
+  await refreshHistoryList();
+  await refreshSubscriptionList();
+}
+
+
+async function handleClearTerminalTasks() {
+  document.getElementById("form-error").textContent = "";
+  setSubmissionNote("");
+  const payload = await clearTerminalTasks();
+  const clearedTaskIds = Array.isArray(payload.clearedTaskIds) ? payload.clearedTaskIds : [];
+  if (clearedTaskIds.includes(state.selectedTaskId)) {
+    state.selectedTaskId = "";
+    state.manualSelection = false;
+    clearTaskDetails();
+  }
+  setSubmissionNote(`已清空 ${Number(payload.clearedCount || 0)} 个已结束任务`);
+  await refreshTaskList();
+}
+
+
 async function handleRetryHistoryFailed() {
   document.getElementById("form-error").textContent = "";
   const payload = await retryHistoryFailedTasks();
@@ -2493,6 +2595,18 @@ if (typeof document !== "undefined") {
     });
   });
 
+  document.getElementById("cancel-queued-button").addEventListener("click", () => {
+    handleCancelQueuedTasks().catch((error) => {
+      document.getElementById("form-error").textContent = error.message || "取消排队失败";
+    });
+  });
+
+  document.getElementById("clear-terminal-tasks-button").addEventListener("click", () => {
+    handleClearTerminalTasks().catch((error) => {
+      document.getElementById("form-error").textContent = error.message || "清空已结束任务失败";
+    });
+  });
+
   document.getElementById("retry-history-failed-button").addEventListener("click", () => {
     handleRetryHistoryFailed().catch((error) => {
       document.getElementById("form-error").textContent = error.message || "重试失败";
@@ -2546,8 +2660,10 @@ if (typeof module !== "undefined") {
     clearAllSubscriptionAlbumScrollPositions,
     clearSubscriptionAlbumFilter,
     clearSubscriptionAlbumSelection,
+    cancelQueuedTasks,
     compareAlbumsByReleaseDateDesc,
     cancelTask,
+    clearTerminalTasks,
     filterSubscriptionAlbums,
     formatSubscriptionScanSummary,
     formatSubscriptionActionSummary,

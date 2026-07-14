@@ -4,6 +4,7 @@ import inspect
 import json
 import mimetypes
 import re
+import socket
 import sqlite3
 import subprocess
 import threading
@@ -91,6 +92,9 @@ DEFAULT_WRAPPER_RECOVERY_CONTAINER_NAME = "wrapper"
 DEFAULT_WRAPPER_RECOVERY_TIMEOUT_SECONDS = 60.0
 DEFAULT_WRAPPER_RECOVERY_COOLDOWN_SECONDS = 120.0
 DEFAULT_WRAPPER_RECOVERY_MAX_RETRIES_PER_TASK = 1
+DEFAULT_WRAPPER_PREFLIGHT_ENABLED = True
+DEFAULT_WRAPPER_PREFLIGHT_TIMEOUT_SECONDS = 3.0
+DEFAULT_WRAPPER_PREFLIGHT_READINESS_TIMEOUT_SECONDS = 30.0
 BUILD_NFO_COMPLETED_DIR_PREFIX = "AMD_COMPLETED_ALBUM_DIR="
 KNOWN_DISC_DIR_NAMES = tuple(f"CD{index}" for index in range(1, 100))
 MAX_TASK_LOG_LINES = 1000
@@ -1252,6 +1256,9 @@ class WrapperRecoveryConfig:
   cooldownSeconds: float = DEFAULT_WRAPPER_RECOVERY_COOLDOWN_SECONDS
   maxRetriesPerTask: int = DEFAULT_WRAPPER_RECOVERY_MAX_RETRIES_PER_TASK
   decryptM3u8Port: str = ""
+  preflightEnabled: bool = DEFAULT_WRAPPER_PREFLIGHT_ENABLED
+  preflightTimeoutSeconds: float = DEFAULT_WRAPPER_PREFLIGHT_TIMEOUT_SECONDS
+  preflightReadinessTimeoutSeconds: float = DEFAULT_WRAPPER_PREFLIGHT_READINESS_TIMEOUT_SECONDS
 
 
 class TaskStore:
@@ -1288,6 +1295,19 @@ class TaskStore:
   def listTasks(self) -> list[DownloadTask]:
     with self._lock:
       return list(self._tasks.values())
+
+  def removeTerminalTasks(self) -> list[DownloadTask]:
+    with self._lock:
+      taskIds = [
+        taskId for taskId, task in self._tasks.items()
+        if task.status in {"completed", "failed", "cancelled"}
+      ]
+      removedTasks: list[DownloadTask] = []
+      for taskId in taskIds:
+        task = self._tasks.pop(taskId, None)
+        if task is not None:
+          removedTasks.append(task)
+      return removedTasks
 
 
 class SerialTaskQueue:
@@ -1345,6 +1365,48 @@ class WrapperRecoveryManager:
         f"({task.wrapperRecoveryAttempts}/{self.config.maxRetriesPerTask})."
       )
       return False
+    task.appendLog("Wrapper recovery: detected recoverable decrypt service error.")
+    if not self._restartContainer(task):
+      return False
+    if self.config.preflightEnabled and self.config.decryptM3u8Port:
+      task.appendLog("Wrapper recovery: waiting for decrypt service readiness before retry.")
+      self._waitForDecryptPortReady(task)
+    return True
+
+  def ensureWrapperReady(self, task: DownloadTask) -> bool:
+    """Best-effort preflight: probe the decrypt port and, when unreachable and
+    recovery is enabled, restart the wrapper container and wait for readiness.
+    Never raises; returns True only when the port is confirmed reachable."""
+    if not self.config.preflightEnabled:
+      return True
+    port = self.config.decryptM3u8Port
+    if not port:
+      return True
+    if probeDecryptPort(port, self.config.preflightTimeoutSeconds):
+      return True
+    task.appendLog(f"Wrapper preflight: decrypt service {port} is unreachable before download.")
+    if not self.config.enabled:
+      task.appendLog("Wrapper preflight: automatic restart disabled, continuing anyway.")
+      return False
+    if not self._restartContainer(task):
+      return False
+    return self._waitForDecryptPortReady(task)
+
+  def _waitForDecryptPortReady(self, task: DownloadTask) -> bool:
+    deadline = time.time() + max(0.0, self.config.preflightReadinessTimeoutSeconds)
+    while True:
+      if probeDecryptPort(self.config.decryptM3u8Port, self.config.preflightTimeoutSeconds):
+        task.appendLog("Wrapper preflight: decrypt service is ready.")
+        return True
+      if time.time() >= deadline:
+        task.appendLog(
+          "Wrapper preflight: decrypt service still unreachable after "
+          f"{self.config.preflightReadinessTimeoutSeconds:g}s, continuing anyway."
+        )
+        return False
+      time.sleep(1.0)
+
+  def _restartContainer(self, task: DownloadTask) -> bool:
     now = time.time()
     with self._lock:
       if self._lastRecoveryAttemptAt > 0 and now - self._lastRecoveryAttemptAt < self.config.cooldownSeconds:
@@ -1354,7 +1416,6 @@ class WrapperRecoveryManager:
       self._lastRecoveryAttemptAt = now
 
     command = buildWrapperRestartCommand(self.config)
-    task.appendLog("Wrapper recovery: detected recoverable decrypt service error.")
     task.appendLog(f"Wrapper recovery: restarting Docker container {self.config.containerName}.")
     try:
       completed = subprocess.run(
@@ -2019,6 +2080,14 @@ def loadWrapperRecoveryConfig(configPath: Path | None = None) -> WrapperRecovery
     getConfigValue(resolvedConfigPath, "wrapper-recovery-max-retries-per-task"),
     DEFAULT_WRAPPER_RECOVERY_MAX_RETRIES_PER_TASK,
   )
+  preflightTimeoutSeconds = parseFloatConfigValue(
+    getConfigValue(resolvedConfigPath, "wrapper-preflight-timeout-seconds"),
+    DEFAULT_WRAPPER_PREFLIGHT_TIMEOUT_SECONDS,
+  )
+  preflightReadinessTimeoutSeconds = parseFloatConfigValue(
+    getConfigValue(resolvedConfigPath, "wrapper-preflight-readiness-timeout-seconds"),
+    DEFAULT_WRAPPER_PREFLIGHT_READINESS_TIMEOUT_SECONDS,
+  )
   return WrapperRecoveryConfig(
     enabled=parseBoolConfigValue(getConfigValue(resolvedConfigPath, "wrapper-recovery-enabled"), default=False),
     containerName=containerName or DEFAULT_WRAPPER_RECOVERY_CONTAINER_NAME,
@@ -2027,6 +2096,12 @@ def loadWrapperRecoveryConfig(configPath: Path | None = None) -> WrapperRecovery
     cooldownSeconds=max(0.0, cooldownSeconds),
     maxRetriesPerTask=max(0, maxRetriesPerTask),
     decryptM3u8Port=(getConfigValue(resolvedConfigPath, "decrypt-m3u8-port") or "").strip(),
+    preflightEnabled=parseBoolConfigValue(
+      getConfigValue(resolvedConfigPath, "wrapper-preflight-enabled"),
+      default=DEFAULT_WRAPPER_PREFLIGHT_ENABLED,
+    ),
+    preflightTimeoutSeconds=max(0.1, preflightTimeoutSeconds),
+    preflightReadinessTimeoutSeconds=max(0.0, preflightReadinessTimeoutSeconds),
   )
 
 
@@ -2038,11 +2113,19 @@ def buildWrapperRestartCommand(config: WrapperRecoveryConfig) -> list[str]:
   return command
 
 
+RECOVERABLE_WRAPPER_ERROR_MARKERS = (
+  "connection reset by peer",
+  "connection refused",
+  "connectex: no connection could be made",
+)
+
+
 def isRecoverableWrapperError(reason: str, decryptM3u8Port: str = "") -> bool:
   normalizedReason = str(reason or "").strip()
   if "Failed to run v2:" not in normalizedReason:
     return False
-  if "connection reset by peer" not in normalizedReason.lower():
+  loweredReason = normalizedReason.lower()
+  if not any(marker in loweredReason for marker in RECOVERABLE_WRAPPER_ERROR_MARKERS):
     return False
   normalizedPort = str(decryptM3u8Port or "").strip()
   if not normalizedPort:
@@ -2053,6 +2136,23 @@ def isRecoverableWrapperError(reason: str, decryptM3u8Port: str = "") -> bool:
     return False
   portPart = normalizedPort.rsplit(":", 1)[-1]
   return bool(portPart and f":{portPart}" in normalizedReason)
+
+
+def probeDecryptPort(decryptM3u8Port: str, timeoutSeconds: float) -> bool:
+  normalizedPort = str(decryptM3u8Port or "").strip()
+  if not normalizedPort or ":" not in normalizedPort:
+    return False
+  host, _, portPart = normalizedPort.rpartition(":")
+  host = host.strip() or "127.0.0.1"
+  try:
+    port = int(portPart.strip())
+  except ValueError:
+    return False
+  try:
+    with socket.create_connection((host, port), timeout=max(0.1, timeoutSeconds)):
+      return True
+  except OSError:
+    return False
 
 
 def getRecoverPendingMaxAgeHours() -> float:
@@ -2126,6 +2226,9 @@ def startTask(
 
   def runTask() -> None:
     try:
+      recoveryManager = app.config.get("WRAPPER_RECOVERY_MANAGER")
+      if isinstance(recoveryManager, WrapperRecoveryManager):
+        recoveryManager.ensureWrapperReady(task)
       runner(task, url, codec)
       if task.status == "completed" and task.result:
         historyStore.saveCompleted(url, task.id, codec, task.result, albumId)
@@ -2206,6 +2309,42 @@ def cancelQueuedTask(
     subscriptionStore.ignoreSeenAlbumAfterTaskCancellation(albumId, task.id)
 
   return {"cancelled": True, "task": task.toDict()}, 200
+
+
+def cancelQueuedTasks(
+  app: Flask,
+  taskStore: TaskStore,
+  taskQueue: SerialTaskQueue,
+  historyStore: DownloadHistoryStore,
+) -> dict[str, object]:
+  tasks = taskStore.listTasks()
+  queuedTasks = [task for task in tasks if task.status == "queued"]
+  cancelledTaskIds: list[str] = []
+  errors: list[dict[str, object]] = []
+  for task in queuedTasks:
+    payload, statusCode = cancelQueuedTask(app, taskStore, taskQueue, historyStore, task.id)
+    if statusCode == 200:
+      cancelledTaskIds.append(task.id)
+      continue
+    errors.append({
+      "taskId": task.id,
+      "statusCode": statusCode,
+      "error": str(payload.get("error", "cancel failed")),
+    })
+  return {
+    "cancelledCount": len(cancelledTaskIds),
+    "skippedCount": len(tasks) - len(queuedTasks),
+    "cancelledTaskIds": cancelledTaskIds,
+    "errors": errors,
+  }
+
+
+def clearTerminalTasks(taskStore: TaskStore) -> dict[str, object]:
+  removedTasks = taskStore.removeTerminalTasks()
+  return {
+    "clearedCount": len(removedTasks),
+    "clearedTaskIds": [task.id for task in removedTasks],
+  }
 
 
 def createTaskResponse(
@@ -3276,6 +3415,14 @@ def createApp(
   @app.post("/api/tasks/retry-failed")
   def retryFailedTasksRoute():
     return jsonify(retryFailedTasks(app, taskStore, historyStore))
+
+  @app.post("/api/tasks/cancel-queued")
+  def cancelQueuedTasksRoute():
+    return jsonify(cancelQueuedTasks(app, taskStore, taskQueue, historyStore))
+
+  @app.post("/api/tasks/clear-terminal")
+  def clearTerminalTasksRoute():
+    return jsonify(clearTerminalTasks(taskStore))
 
   @app.get("/api/tasks")
   def listTasksRoute():

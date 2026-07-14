@@ -161,7 +161,11 @@
                   <h3>任务列表</h3>
                   <p>运行中、排队和最近完成任务。</p>
                 </div>
-                <button id="retry-failed-button" type="button" class="secondary-button">重试失败</button>
+                <div class="panel-actions">
+                  <button id="cancel-queued-button" type="button" class="secondary-button">取消排队</button>
+                  <button id="clear-terminal-tasks-button" type="button" class="secondary-button">清空已结束</button>
+                  <button id="retry-failed-button" type="button" class="secondary-button">重试失败</button>
+                </div>
               </div>
               <div id="task-list" class="task-list">
                 <p class="empty-text">暂无任务</p>

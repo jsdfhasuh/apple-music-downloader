@@ -2,6 +2,7 @@ import io
 import json
 import os
 import shutil
+import socket
 import sqlite3
 import subprocess
 import tempfile
@@ -26,6 +27,7 @@ from webapp.app import (
   getArtworkCacheDir,
   hasUsableCompletedRecord,
   isRecoverableWrapperError,
+  probeDecryptPort,
   resultItemFileExists,
   runAutomaticSubscriptionScan,
   startSubscriptionScheduler,
@@ -114,6 +116,13 @@ def failWithWrapperReset(task: DownloadTask) -> None:
 
 class FlaskDashboardTest(unittest.TestCase):
   def setUp(self):
+    # Preflight defaults on and would probe the real decrypt endpoint (and even
+    # attempt a docker restart) resolved from the repo config. Force the probe
+    # to report the wrapper as reachable so the suite stays hermetic; dedicated
+    # preflight tests override this patch explicitly.
+    self._probePatcher = patch("webapp.app.probeDecryptPort", return_value=True)
+    self._probePatcher.start()
+    self.addCleanup(self._probePatcher.stop)
     self.tempDir = tempfile.TemporaryDirectory()
     self.resultPath = Path(self.tempDir.name) / "downloads" / "ALAC" / "example.flac"
     self.resultPath.parent.mkdir(parents=True)
@@ -880,6 +889,109 @@ class FlaskDashboardTest(unittest.TestCase):
 
     self.assertEqual(startedUrls, ["https://music.apple.com/cn/album/first/111"])
 
+  def testQueuedTasksCanBeCancelledInBulk(self):
+    startedUrls: list[str] = []
+    firstTaskStarted = threading.Event()
+    releaseFirstTask = threading.Event()
+
+    def waitForStatus(client, taskId, expectedStatus, timeout=2.0):
+      deadline = time.time() + timeout
+      while time.time() < deadline:
+        payload = client.get(f"/api/tasks/{taskId}").get_json()
+        if payload["status"] == expectedStatus:
+          return payload
+        time.sleep(0.01)
+      self.fail(f"task {taskId} did not reach status {expectedStatus}")
+
+    def fakeRunner(task, url, codec):
+      startedUrls.append(url)
+      task.setStage("downloading")
+      task.setStatus("running")
+      if len(startedUrls) == 1:
+        firstTaskStarted.set()
+        releaseFirstTask.wait(timeout=2.0)
+      task.setResult([{
+        "path": f"/downloads/{len(startedUrls)}.flac",
+        "artist": "Example Artist",
+        "album": "Example Album",
+        "song": "Example Song",
+      }])
+      task.setStage("completed")
+      task.setStatus("completed")
+      task.setProgress(100)
+
+    app = createApp(
+      runnerFactory=lambda: fakeRunner,
+      dbPath=f"{self.tempDir.name}/bulk-cancel-downloads.db"
+    )
+    app.config["TESTING"] = False
+    client = app.test_client()
+    historyStore = app.config["HISTORY_STORE"]
+
+    try:
+      firstPayload = client.post(
+        "/api/downloads",
+        data=json.dumps({"url": "https://music.apple.com/cn/album/first/111"}),
+        content_type="application/json",
+      ).get_json()
+      self.assertTrue(firstTaskStarted.wait(timeout=2.0))
+
+      secondPayload = client.post(
+        "/api/downloads",
+        data=json.dumps({"url": "https://music.apple.com/cn/album/second/222"}),
+        content_type="application/json",
+      ).get_json()
+      thirdPayload = client.post(
+        "/api/downloads",
+        data=json.dumps({"url": "https://music.apple.com/cn/album/third/333"}),
+        content_type="application/json",
+      ).get_json()
+      self.assertEqual(secondPayload["status"], "queued")
+      self.assertEqual(thirdPayload["status"], "queued")
+
+      response = client.post("/api/tasks/cancel-queued")
+      payload = response.get_json()
+
+      self.assertEqual(response.status_code, 200)
+      self.assertEqual(payload["cancelledCount"], 2)
+      self.assertEqual(payload["skippedCount"], 1)
+      self.assertEqual(payload["errors"], [])
+      self.assertCountEqual(payload["cancelledTaskIds"], [secondPayload["taskId"], thirdPayload["taskId"]])
+      self.assertEqual(waitForStatus(client, secondPayload["taskId"], "cancelled")["stage"], "cancelled")
+      self.assertEqual(waitForStatus(client, thirdPayload["taskId"], "cancelled")["stage"], "cancelled")
+      self.assertEqual(historyStore.getByUrl("https://music.apple.com/cn/album/second/222")["status"], "cancelled")
+      self.assertEqual(historyStore.getByUrl("https://music.apple.com/cn/album/third/333")["status"], "cancelled")
+      self.assertEqual(startedUrls, ["https://music.apple.com/cn/album/first/111"])
+    finally:
+      releaseFirstTask.set()
+
+    waitForStatus(client, firstPayload["taskId"], "completed")
+
+  def testTerminalTasksCanBeClearedWithoutDeletingHistory(self):
+    firstResponse = self.client.post(
+      "/api/downloads",
+      data=json.dumps({"url": "https://music.apple.com/cn/album/first/111"}),
+      content_type="application/json",
+    )
+    secondResponse = self.client.post(
+      "/api/downloads",
+      data=json.dumps({"url": "https://music.apple.com/cn/album/second/222"}),
+      content_type="application/json",
+    )
+    self.assertEqual(firstResponse.status_code, 202)
+    self.assertEqual(secondResponse.status_code, 202)
+    self.assertEqual(len(self.client.get("/api/tasks").get_json()), 2)
+
+    response = self.client.post("/api/tasks/clear-terminal")
+    payload = response.get_json()
+
+    self.assertEqual(response.status_code, 200)
+    self.assertEqual(payload["clearedCount"], 2)
+    self.assertEqual(self.client.get("/api/tasks").get_json(), [])
+    historyPayload = self.client.get("/api/history").get_json()
+    self.assertEqual(len(historyPayload), 2)
+    self.assertEqual({record["status"] for record in historyPayload}, {"completed"})
+
   def testRecoverPendingHistoryRestoresRunningAndQueuedTasks(self):
     dbPath = f"{self.tempDir.name}/recover-downloads.db"
     historyStore = DownloadHistoryStore(dbPath)
@@ -1050,6 +1162,19 @@ class FlaskDashboardTest(unittest.TestCase):
       "Failed to dl aac-lc: Unavailable",
       "192.168.100.56:10020",
     ))
+    self.assertTrue(isRecoverableWrapperError(
+      "Failed to run v2: decryptFragment: dial tcp 192.168.100.56:10020: connect: connection refused",
+      "192.168.100.56:10020",
+    ))
+    self.assertTrue(isRecoverableWrapperError(
+      "Failed to run v2: decryptFragment: dial tcp 192.168.100.56:10020: "
+      "connectex: No connection could be made because the target machine actively refused it.",
+      "192.168.100.56:10020",
+    ))
+    self.assertFalse(isRecoverableWrapperError(
+      "Failed to run v2: decryptFragment: dial tcp 192.168.100.56:10020: connect: connection refused",
+      "",
+    ))
     self.assertFalse(isRecoverableWrapperError(
       "Failed to run v2: decryptFragment: read tcp 192.168.100.93:59468->192.168.100.56:10020: connect: no route to host",
       "192.168.100.56:10020",
@@ -1112,6 +1237,80 @@ class FlaskDashboardTest(unittest.TestCase):
     self.assertEqual(originalTask["status"], "failed")
     self.assertTrue(any("queued automatic retry task" in line for line in originalTask["logs"]))
     self.assertEqual(len(tasks), 2)
+    self.assertEqual(historyRecord["status"], "completed")
+
+  def testWrapperRecoveryWaitsForReadinessBeforeAutomaticRetry(self):
+    events: list[str] = []
+
+    def runner(task, url, codec):
+      events.append(f"runner:{task.wrapperRecoveryAttempts}")
+      if task.wrapperRecoveryAttempts == 0:
+        failWithWrapperReset(task)
+        return
+      task.setResult([{
+        "path": "/downloads/readiness-recovered.flac",
+        "artist": "Recovered Artist",
+        "album": "Recovered Album",
+        "song": "Recovered Song",
+      }])
+      task.setStage("completed")
+      task.setStatus("completed")
+      task.setProgress(100)
+
+    app = self.createAppWithConfig(
+      "\n".join([
+        "wrapper-recovery-enabled: true",
+        'wrapper-recovery-container-name: "wrapper"',
+        'decrypt-m3u8-port: "192.168.100.56:10020"',
+        "wrapper-recovery-cooldown-seconds: 120",
+        "wrapper-preflight-enabled: true",
+        "wrapper-preflight-readiness-timeout-seconds: 5",
+      ]),
+      lambda: runner,
+      "wrapper-readiness-retry-downloads.db",
+    )
+    client = app.test_client()
+    probeResults = iter([True, False, True, True])
+
+    def probePort(*_args):
+      result = next(probeResults)
+      events.append(f"probe:{result}")
+      return result
+
+    def restartWrapper(*_args, **_kwargs):
+      events.append("restart")
+      return subprocess.CompletedProcess(["docker", "restart", "wrapper"], 0, stdout="wrapper\n")
+
+    with patch("webapp.app.probeDecryptPort", side_effect=probePort) as probe, patch(
+      "webapp.app.subprocess.run",
+      side_effect=restartWrapper,
+    ) as restartRun, patch("webapp.app.time.sleep"):
+      response = client.post(
+        "/api/downloads",
+        data=json.dumps({"url": "https://music.apple.com/cn/album/wrapper-readiness/112"}),
+        content_type="application/json",
+      )
+
+    payload = response.get_json()
+    originalTask = client.get(f"/api/tasks/{payload['taskId']}").get_json()
+    historyRecord = app.config["HISTORY_STORE"].getByUrl(
+      "https://music.apple.com/cn/album/wrapper-readiness/112"
+    )
+
+    self.assertEqual(response.status_code, 202)
+    self.assertEqual(restartRun.call_count, 1)
+    self.assertEqual(probe.call_count, 4)
+    self.assertEqual(events, [
+      "probe:True",
+      "runner:0",
+      "restart",
+      "probe:False",
+      "probe:True",
+      "probe:True",
+      "runner:1",
+    ])
+    self.assertTrue(any("waiting for decrypt service readiness" in line for line in originalTask["logs"]))
+    self.assertTrue(any("decrypt service is ready" in line for line in originalTask["logs"]))
     self.assertEqual(historyRecord["status"], "completed")
 
   def testWrapperRecoveryUsesConfiguredDockerContext(self):
@@ -1303,6 +1502,147 @@ class FlaskDashboardTest(unittest.TestCase):
     self.assertEqual(len(tasks), 2)
     self.assertEqual(retryTask["status"], "failed")
     self.assertTrue(any("automatic retry limit reached" in line for line in retryTaskDetails["logs"]))
+
+  def testProbeDecryptPortDetectsReachableAndUnreachableEndpoints(self):
+    listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    listener.bind(("127.0.0.1", 0))
+    listener.listen(1)
+    host, port = listener.getsockname()
+    try:
+      self.assertTrue(probeDecryptPort(f"{host}:{port}", 1.0))
+    finally:
+      listener.close()
+    # Port is closed now, so a fresh probe must fail.
+    self.assertFalse(probeDecryptPort(f"{host}:{port}", 0.5))
+    self.assertFalse(probeDecryptPort("", 0.5))
+    self.assertFalse(probeDecryptPort("not-a-port", 0.5))
+
+  def testPreflightRestartsWrapperWhenPortUnreachableThenRuns(self):
+    calls: list[str] = []
+
+    def runner(task, url, codec):
+      calls.append(task.id)
+      task.setResult([{
+        "path": "/downloads/preflight.flac",
+        "artist": "Artist",
+        "album": "Album",
+        "song": "Song",
+      }])
+      task.setStage("completed")
+      task.setStatus("completed")
+      task.setProgress(100)
+
+    app = self.createAppWithConfig(
+      "\n".join([
+        "wrapper-recovery-enabled: true",
+        'wrapper-recovery-container-name: "wrapper"',
+        'decrypt-m3u8-port: "192.168.100.56:10020"',
+        "wrapper-recovery-cooldown-seconds: 0",
+        "wrapper-preflight-enabled: true",
+        "wrapper-preflight-readiness-timeout-seconds: 5",
+      ]),
+      lambda: runner,
+      "wrapper-preflight-downloads.db",
+    )
+    client = app.test_client()
+
+    # Port unreachable on the first probe, ready after the restart.
+    with patch("webapp.app.probeDecryptPort", side_effect=[False, True]) as probe, patch(
+      "webapp.app.subprocess.run",
+      return_value=subprocess.CompletedProcess(["docker", "restart", "wrapper"], 0, stdout="wrapper\n"),
+    ) as restartRun:
+      response = client.post(
+        "/api/downloads",
+        data=json.dumps({"url": "https://music.apple.com/cn/album/preflight/900"}),
+        content_type="application/json",
+      )
+
+    payload = response.get_json()
+    taskDetails = client.get(f"/api/tasks/{payload['taskId']}").get_json()
+
+    self.assertEqual(response.status_code, 202)
+    self.assertEqual(restartRun.call_args.args[0], ["docker", "restart", "wrapper"])
+    self.assertEqual(restartRun.call_count, 1)
+    self.assertGreaterEqual(probe.call_count, 2)
+    self.assertEqual(len(calls), 1)
+    self.assertEqual(taskDetails["status"], "completed")
+    self.assertTrue(any("decrypt service is ready" in line for line in taskDetails["logs"]))
+
+  def testPreflightSkipsRestartWhenRecoveryDisabled(self):
+    def runner(task, url, codec):
+      task.setResult([{
+        "path": "/downloads/norecovery.flac",
+        "artist": "Artist",
+        "album": "Album",
+        "song": "Song",
+      }])
+      task.setStage("completed")
+      task.setStatus("completed")
+      task.setProgress(100)
+
+    app = self.createAppWithConfig(
+      "\n".join([
+        "wrapper-recovery-enabled: false",
+        'decrypt-m3u8-port: "192.168.100.56:10020"',
+        "wrapper-preflight-enabled: true",
+      ]),
+      lambda: runner,
+      "wrapper-preflight-norecovery-downloads.db",
+    )
+    client = app.test_client()
+
+    with patch("webapp.app.probeDecryptPort", return_value=False), patch(
+      "webapp.app.subprocess.run",
+    ) as restartRun:
+      response = client.post(
+        "/api/downloads",
+        data=json.dumps({"url": "https://music.apple.com/cn/album/norecovery/901"}),
+        content_type="application/json",
+      )
+
+    payload = response.get_json()
+    taskDetails = client.get(f"/api/tasks/{payload['taskId']}").get_json()
+
+    self.assertEqual(response.status_code, 202)
+    restartRun.assert_not_called()
+    self.assertEqual(taskDetails["status"], "completed")
+    self.assertTrue(any("automatic restart disabled" in line for line in taskDetails["logs"]))
+
+  def testPreflightDisabledDoesNotProbe(self):
+    def runner(task, url, codec):
+      task.setResult([{
+        "path": "/downloads/disabled.flac",
+        "artist": "Artist",
+        "album": "Album",
+        "song": "Song",
+      }])
+      task.setStage("completed")
+      task.setStatus("completed")
+      task.setProgress(100)
+
+    app = self.createAppWithConfig(
+      "\n".join([
+        "wrapper-recovery-enabled: true",
+        'decrypt-m3u8-port: "192.168.100.56:10020"',
+        "wrapper-preflight-enabled: false",
+      ]),
+      lambda: runner,
+      "wrapper-preflight-disabled-downloads.db",
+    )
+    client = app.test_client()
+
+    with patch("webapp.app.probeDecryptPort", return_value=False) as probe, patch(
+      "webapp.app.subprocess.run",
+    ) as restartRun:
+      response = client.post(
+        "/api/downloads",
+        data=json.dumps({"url": "https://music.apple.com/cn/album/disabled/902"}),
+        content_type="application/json",
+      )
+
+    self.assertEqual(response.status_code, 202)
+    probe.assert_not_called()
+    restartRun.assert_not_called()
 
   def testRetryFailedTasksReturnsZeroWhenNoFailures(self):
     response = self.client.post("/api/tasks/retry-failed")

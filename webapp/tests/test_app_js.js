@@ -4,9 +4,11 @@ const assert = require("node:assert/strict")
 const {
   bindViewNavigation,
   bindSidebarToggle,
+  cancelQueuedTasks,
   clearAllSubscriptionAlbumSelections,
   clearAllSubscriptionAlbumFilters,
   clearAllSubscriptionAlbumScrollPositions,
+  clearTerminalTasks,
   compareAlbumsByReleaseDateDesc,
   cancelTask,
   filterSubscriptionAlbums,
@@ -256,6 +258,7 @@ test("getTaskSummaryCounts separates queued and running", () => {
     queueCount: 1,
     successCount: 1,
     failureCount: 1,
+    terminalCount: 3,
   })
 })
 
@@ -521,6 +524,32 @@ test("renderSubscriptionAlbums includes album artwork", () => {
   assert.match(html, /class="subscription-album-artwork"/)
   assert.match(html, /album-111%2F512x512bb\.jpg/)
   assert.match(html, /New Album/)
+})
+
+test("renderSubscriptionAlbums hides neutral detected status for handled albums", () => {
+  clearAllSubscriptionAlbumSelections()
+  clearAllSubscriptionAlbumFilters()
+  const html = renderSubscriptionAlbums({
+    id: 7,
+    recentAlbums: [{
+      albumId: "111",
+      albumName: "Ignored Album",
+      albumUrl: "https://music.apple.com/cn/album/ignored/111",
+      userState: "ignored",
+      detectedStatus: "missing",
+    }, {
+      albumId: "222",
+      albumName: "Ignored Failed Album",
+      albumUrl: "https://music.apple.com/cn/album/ignored-failed/222",
+      userState: "ignored",
+      detectedStatus: "failed_history",
+    }],
+  })
+
+  assert.doesNotMatch(html, /album-status-missing/)
+  assert.doesNotMatch(html, />待处理</)
+  assert.match(html, /已忽略/)
+  assert.match(html, /失败历史/)
 })
 
 test("renderSubscriptionAlbums shows bulk selection controls and selected count", () => {
@@ -943,6 +972,54 @@ test("cancelTask posts to queued task cancel endpoint", async () => {
   assert.equal(capturedUrl, "/api/tasks/task-1/cancel")
   assert.equal(capturedOptions.method, "POST")
   assert.deepEqual(payload, { cancelled: true, task: { taskId: "task-1", status: "cancelled" } })
+
+  global.fetch = originalFetch
+})
+
+test("cancelQueuedTasks posts to bulk queued cancel endpoint", async () => {
+  const originalFetch = global.fetch
+  let capturedUrl = null
+  let capturedOptions = null
+  global.fetch = async (url, options) => {
+    capturedUrl = url
+    capturedOptions = options
+    return {
+      ok: true,
+      async json() {
+        return { cancelledCount: 2, skippedCount: 1, cancelledTaskIds: ["task-1", "task-2"], errors: [] }
+      },
+    }
+  }
+
+  const payload = await cancelQueuedTasks()
+
+  assert.equal(capturedUrl, "/api/tasks/cancel-queued")
+  assert.equal(capturedOptions.method, "POST")
+  assert.deepEqual(payload, { cancelledCount: 2, skippedCount: 1, cancelledTaskIds: ["task-1", "task-2"], errors: [] })
+
+  global.fetch = originalFetch
+})
+
+test("clearTerminalTasks posts to clear terminal endpoint", async () => {
+  const originalFetch = global.fetch
+  let capturedUrl = null
+  let capturedOptions = null
+  global.fetch = async (url, options) => {
+    capturedUrl = url
+    capturedOptions = options
+    return {
+      ok: true,
+      async json() {
+        return { clearedCount: 2, clearedTaskIds: ["done", "failed"] }
+      },
+    }
+  }
+
+  const payload = await clearTerminalTasks()
+
+  assert.equal(capturedUrl, "/api/tasks/clear-terminal")
+  assert.equal(capturedOptions.method, "POST")
+  assert.deepEqual(payload, { clearedCount: 2, clearedTaskIds: ["done", "failed"] })
 
   global.fetch = originalFetch
 })
