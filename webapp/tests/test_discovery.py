@@ -47,6 +47,36 @@ class AlbumDiscoveryControlTest(unittest.TestCase):
       query = {"orderId": orderId} if orderId else {}
       return client.get(API_PATH, headers=AUTH, query_string=query).get_json()
 
+  def closeOrder(self, orderId="discovery-original", headers=AUTH):
+    with self.app.test_client() as client:
+      return client.post(API_PATH + "/close-if-unaccepted", headers=headers,
+                         json={"url": ALBUM_URL, "orderId": orderId})
+
+  def test_closed_unaccepted_order_cannot_launch_after_restart(self) -> None:
+    self.assertEqual(self.closeOrder(headers={}).status_code, 401)
+    self.assertEqual(self.inspect("discovery-original")["status"], "absent")
+    result = self.closeOrder().get_json()
+    self.assertEqual((result["status"], result["decision"]), ("rejected", "closed_without_acceptance"))
+    restarted = self.createApp()
+    self.assertEqual(self.inspect("discovery-original", restarted), result)
+    self.assertEqual(self.submit(app=restarted).get_json(), result)
+    self.assertEqual(self.calls, [])
+    charged = self.submit(orderId="new-order").get_json()
+    self.assertEqual(self.closeOrder("new-order").get_json(), charged)
+    self.assertEqual(len(self.calls), 1)
+
+  def test_racing_close_and_submit_returns_one_durable_outcome(self) -> None:
+    start = Barrier(2, timeout=5)
+    def run(operation):
+      start.wait()
+      return operation().get_json()
+    with ThreadPoolExecutor(max_workers=2) as pool:
+      submitted, closed = list(pool.map(run, (self.submit, self.closeOrder)))
+    self.assertEqual(submitted, closed)
+    self.assertIn(closed["status"], {"submitted", "rejected"})
+    self.assertEqual(self.inspect("discovery-original"), closed)
+    self.assertEqual(len(self.calls), int(closed["status"] == "submitted"))
+
   def test_exact_storefront_and_machine_authentication(self) -> None:
     with self.app.test_client() as client:
       self.assertEqual(client.get(API_PATH).status_code, 401)

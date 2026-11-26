@@ -68,6 +68,11 @@ class AlbumDiscoveryControl:
         CREATE INDEX IF NOT EXISTS idx_discovery_album_requests_album
         ON discovery_album_requests(album_id)
       """)
+      db.execute("""
+        CREATE TABLE IF NOT EXISTS discovery_unaccepted_orders (
+          order_id TEXT PRIMARY KEY, album_id TEXT NOT NULL
+        )
+      """)
 
   def _connect(self) -> sqlite3.Connection:
     db = sqlite3.connect(self._dbPath, timeout=10)
@@ -122,6 +127,15 @@ class AlbumDiscoveryControl:
       "albumId": albumId, "orderId": orderId, "status": "absent",
       "taskId": None, "taskStatus": None, "batchIds": batches,
     }
+    closed = db.execute(
+      "SELECT album_id FROM discovery_unaccepted_orders WHERE order_id = ?", (orderId,)
+    ).fetchone() if orderId is not None else None
+    if closed is not None:
+      if closed["album_id"] == albumId:
+        state.update(status="rejected", decision="closed_without_acceptance", batchIds=[])
+      else:
+        state.update(status="unknown")
+      return state, closed
     if match is not None and match["album_id"] != albumId:
       state.update(status="unknown")
       return state, match
@@ -193,7 +207,12 @@ class AlbumDiscoveryControl:
         "SELECT url FROM discovery_album_requests WHERE order_id = ?", (orderId,)
       ).fetchone()["url"]
 
-  def _accept(self, albumId: str, orderId: str, url: str) -> None:
+  def closeIfUnaccepted(self, albumId: str, orderId: str, url: str) -> dict:
+    with self.lock:
+      self._accept(albumId, orderId, url, closeIfAbsent=True)
+      return self.inspect(albumId, orderId, None)
+
+  def _accept(self, albumId: str, orderId: str, url: str, *, closeIfAbsent: bool = False) -> None:
     with closing(self._connect()) as db, db:
       db.execute("BEGIN IMMEDIATE")
       state, match = self._state(db, albumId, orderId)
@@ -201,6 +220,13 @@ class AlbumDiscoveryControl:
         return
       status, taskId = state["status"], state["taskId"]
       if status == "absent":
+        if closeIfAbsent:
+          # Fence any delayed POST for this order before acknowledging non-acceptance.
+          db.execute(
+            "INSERT INTO discovery_unaccepted_orders (order_id,album_id) VALUES (?,?)",
+            (orderId, albumId),
+          )
+          return
         status, taskId = "submitted", uuid.uuid4().hex
         # Commit the queue record and the remote order in the same transaction.
         # Existing downloader startup recovery can launch it after an interruption.
@@ -237,8 +263,9 @@ def registerAlbumDiscovery(
   app.config["ALBUM_DISCOVERY_CONTROL"] = control
   expected = ("Bearer " + accessKey).encode()
 
-  @app.route("/api/discovery/albums/<albumId>", methods=("GET", "POST"))
-  def controlAlbum(albumId: str):
+  @app.route("/api/discovery/albums/<albumId>", methods=("GET", "POST"), defaults={"closeOnly": False})
+  @app.post("/api/discovery/albums/<albumId>/close-if-unaccepted", defaults={"closeOnly": True})
+  def controlAlbum(albumId: str, closeOnly: bool):
     if not hmac.compare_digest(request.headers.get("Authorization", "").encode(), expected):
       return jsonify(error="authentication required"), 401
     if not ALBUM_ID.fullmatch(albumId):
@@ -255,4 +282,6 @@ def registerAlbumDiscovery(
     url = payload.get("url") if isinstance(payload, dict) else None
     if not isinstance(orderId, str) or not TASK_ID.fullmatch(orderId) or cnAlbumId(url) != albumId:
       return jsonify(error="verified CN album URL and order ID are required"), 400
+    if closeOnly:
+      return jsonify(control.closeIfUnaccepted(albumId, orderId, url))
     return jsonify(control.submit(albumId, orderId, url))
