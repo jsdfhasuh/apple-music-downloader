@@ -25,6 +25,7 @@ from flask import Flask, Response, jsonify, render_template, request, send_file
 
 from webapp.apple_music import AppleMusicAlbum, AppleMusicArtist, AppleMusicClient, normalizeStorefront, parseAlbumIdFromUrl, parseArtistUrl
 from webapp.config_loader import getConfigValue, resolveConfigPath
+from webapp.discovery import SOURCE as ALBUM_DISCOVERY_SOURCE, registerAlbumDiscovery
 
 
 APPLE_MUSIC_URL_RE = re.compile(r"^https://music\.apple\.com/[a-z]{2}/")
@@ -2221,8 +2222,17 @@ def startTask(
   wrapperRecoveryAttempts: int = 0,
 ) -> dict[str, object]:
   albumId = extractAlbumIdFromUrl(url)
-  task = taskStore.createTask(url, codec, source, taskId, wrapperRecoveryAttempts)
   runner = app.config["RUNNER_FACTORY"]()
+  discovery = app.config.get("ALBUM_DISCOVERY_CONTROL")
+  if discovery is None:
+    task = taskStore.createTask(url, codec, source, taskId, wrapperRecoveryAttempts)
+  else:
+    with discovery.lock:
+      if source != ALBUM_DISCOVERY_SOURCE and taskId is None:
+        active = discovery.active(url)
+        if active is not None:
+          return active.toDict()
+      task = taskStore.createTask(url, codec, source, taskId, wrapperRecoveryAttempts)
 
   def runTask() -> None:
     try:
@@ -3188,6 +3198,16 @@ def createApp(
   subscriptionStore.migrateSubscriptionsToStorefront(app.config["SUBSCRIPTION_STOREFRONT"])
   app.config["ARTWORK_CACHE_DIR"] = Path(historyDbPath).parent / "artwork_cache"
   app.config["WRAPPER_RECOVERY_MANAGER"] = WrapperRecoveryManager(loadWrapperRecoveryConfig(configPath))
+  registerAlbumDiscovery(
+    app,
+    historyDbPath,
+    getConfigValue(configPath, "web-access-key") or "",
+    taskStore.listTasks,
+    lambda url, taskId: startTask(
+      app, taskStore, taskQueue, historyStore, url, "alac",
+      ALBUM_DISCOVERY_SOURCE, taskId=taskId,
+    ),
+  )
 
   @app.get("/")
   def index() -> str:

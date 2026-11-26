@@ -1,0 +1,13 @@
+# Oracle album discovery control
+
+The Supysonic discovery worker checks and submits whole Apple Music China mainland releases through the existing Oracle webapp and serial download queue. An empty `web-access-key` keeps the discovery endpoint disabled. The client reads this key from its control secret file. It uses the separate delivery key for the existing OpenWrt manifest API.
+
+## HTTP contract
+
+- `GET /api/discovery/albums/<albumId>` queries current jobs, subscriptions, download history and retained manifests for the exact CN release. Optional `orderId` recovers the durable request and `taskId` can identify a previously seen attempt. The check leaves queue and history state intact.
+- `POST /api/discovery/albums/<albumId>` accepts `{"url":"https://music.apple.com/cn/album/…/123","orderId":"…"}`. Repeat the identical order ID after a lost response. Its request record and initial queued task commit together in the existing history database. Existing startup recovery can restore the queued job with that task ID. A downloader retry may expose a newer task ID while retaining the request disposition and original order ID.
+- The response contains `albumId`, `orderId`, `status`, `taskId`, `taskStatus`, and `batchIds`. `submitted` identifies the request that acquired a new download, `associated` identifies an existing job or delivery, `absent` means the release lookup found no qualifying prior job, and `unknown` means the client must keep its existing reservation and reconcile. Manifests are read through `/delivery/v1/batches/<batchId>`.
+
+The Oracle HTTP delivery build already has a locally applied delivery module and access middleware. When incorporating this change there, retain those modules and their registrations, add `webapp/discovery.py`, and apply the discovery import, registration and queue-admission changes from `webapp/app.py`. Register the controller before the existing pending-task recovery and subscription scheduler. Keep the existing single webapp instance that owns the serial download queue. OpenWrt continues to receive and acknowledge delivery batches using its existing job.
+
+For an isolated check run `python -m unittest webapp.tests.test_discovery`. The tests use a temporary queue database and an injected downloader, including replay after request interruption. For a deployed read-only check, an authenticated GET for a known CN release returns the same task or historical batch as the dashboard. A normal deployment can verify the two credentials independently against the control and manifest endpoints before enabling automatic Supysonic submission.

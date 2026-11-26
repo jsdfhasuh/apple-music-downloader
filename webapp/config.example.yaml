@@ -3,6 +3,10 @@
 # Used by tools/build_nfo.py when the webapp post-processing step moves albums.
 completed-root-folder: "/downloads/completed"
 
+# Shared key for the Supysonic discovery control API. Leave empty to disable it.
+# Oracle's delivery API retains its own, separate key.
+web-access-key: ""
+
 # Apple Music lookup settings used by artist subscriptions.
 storefront: "us"
 subscription-storefront: "cn"
